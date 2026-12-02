@@ -107,6 +107,8 @@ fn main() {
         // `ionconnect-core` de forma ordenada — le llega SIGTERM, avisa a
         // los peers con `Disconnect` y recién ahí termina, así el otro
         // equipo no queda reintentando ni con el mouse agarrado.
+        // `confirm_close` ya lo apaga fuera del hilo principal antes de
+        // pedir la salida; esto queda como red para cualquier otro camino.
         if let RunEvent::Exit = event {
             let state = app_handle.state::<AppState>();
             if let Ok(mut guard) = state.core_child.lock()

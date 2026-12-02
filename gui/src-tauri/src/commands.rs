@@ -569,12 +569,54 @@ pub async fn send_files_dialog(
 }
 
 /// El usuario confirmó en el modal que quiere cerrar. Sale de la app de
-/// forma ordenada: dispara `RunEvent::Exit`, que apaga `ionconnect-core` con
-/// SIGTERM (`graceful_kill`), y este a su vez avisa a los peers con
-/// `Disconnect` antes de terminar.
+/// forma ordenada: apaga `ionconnect-core` con SIGTERM (`graceful_kill`),
+/// que a su vez avisa a los peers con `Disconnect` antes de terminar, y
+/// recién ahí pide la salida de la app.
+///
+/// Las ventanas se ocultan al instante y el apagado de `core` (hasta 2 s)
+/// corre en un hilo aparte: antes corría en el hilo principal dentro de
+/// `RunEvent::Exit`, con la ventana visible y congelada — y bajo GNOME eso
+/// dispara el diálogo de "no responde". Además se arma un watchdog que
+/// fuerza la salida si el cierre normal no termina a tiempo (p. ej. el
+/// desmontaje del webview colgado en algunos drivers).
 #[tauri::command]
 pub fn confirm_close(app: AppHandle) {
-    app.exit(0);
+    for window in app.webview_windows().values() {
+        let _ = window.hide();
+    }
+    std::thread::spawn(move || {
+        let child = app
+            .state::<AppState>()
+            .core_child
+            .lock()
+            .ok()
+            .and_then(|mut guard| guard.take());
+        if let Some(mut child) = child {
+            graceful_kill(&mut child);
+        }
+        arm_exit_watchdog();
+        app.exit(0);
+    });
+}
+
+/// Margen para que el cierre ordenado de Tauri termine antes de forzarlo.
+const EXIT_WATCHDOG: Duration = Duration::from_secs(3);
+
+/// Si el proceso sigue vivo pasado [`EXIT_WATCHDOG`], sale a la fuerza. En
+/// Unix con `_exit`, que no corre los `atexit` de las librerías nativas
+/// (justo donde suele quedar trabado el desmontaje del webview).
+fn arm_exit_watchdog() {
+    std::thread::spawn(|| {
+        std::thread::sleep(EXIT_WATCHDOG);
+        eprintln!("el cierre no terminó en {EXIT_WATCHDOG:?}; forzando la salida");
+        #[cfg(unix)]
+        // SAFETY: `_exit` termina el proceso sin tocar estado compartido.
+        unsafe {
+            libc::_exit(0);
+        }
+        #[cfg(not(unix))]
+        std::process::exit(0);
+    });
 }
 
 /// Mata el proceso `ionconnect-core` iniciado por [`start_core`], si hay
