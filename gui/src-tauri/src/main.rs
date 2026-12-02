@@ -64,7 +64,8 @@ fn main() {
         })
         .on_window_event(|window, event| match event {
             // Cerrar la ventana corta las conexiones activas: se veta el
-            // cierre y se le pide al frontend que muestre la confirmación.
+            // cierre y se le avisa al frontend, que pide confirmación solo si
+            // hay algún equipo conectado (si no, sale directo).
             // "Cerrar" invoca `confirm_close`, que hace salir la app de
             // forma ordenada.
             WindowEvent::CloseRequested { api, .. } => {

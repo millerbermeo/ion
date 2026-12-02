@@ -817,8 +817,9 @@ async function loadDevices(status) {
    Confirmación al cerrar la ventana
    El backend (Rust) intercepta el cierre real (`CloseRequested` →
    `prevent_close`) y llama a `window.__ionCloseRequested()` vía `eval`. Acá
-   solo se muestra el modal; "Cerrar" invoca `confirm_close`, que hace salir
-   la app de forma ordenada (SIGTERM a core → avisa a los peers).
+   se muestra el modal solo si hay algún equipo conectado; si no, se sale
+   directo. "Cerrar" invoca `confirm_close`, que hace salir la app de forma
+   ordenada (SIGTERM a core → avisa a los peers).
    ========================================================================== */
 
 function showCloseModal() {
@@ -829,6 +830,33 @@ function showCloseModal() {
 
 function hideCloseModal() {
   document.getElementById("close-modal").hidden = true;
+}
+
+/// Pedido de cierre desde el backend. Si no hay ningún equipo conectado no
+/// hay nada que cortar, así que se sale directo sin preguntar. El estado se
+/// consulta en el momento (no el del último sondeo) para no cerrar sin aviso
+/// justo cuando alguien se acaba de conectar; ante cualquier error se
+/// pregunta igual, por las dudas.
+async function onCloseRequested() {
+  let anyConnected = true;
+  try {
+    const snapshot = await invoke()("get_core_snapshot");
+    const devices = await invoke()("list_devices");
+    anyConnected =
+      (snapshot.running && snapshot.status === "connected") ||
+      devices.some((d) => d.connected);
+  } catch {
+    // Sin estado confiable: mostrar la confirmación.
+  }
+  if (anyConnected) {
+    showCloseModal();
+    return;
+  }
+  try {
+    await invoke()("confirm_close");
+  } catch {
+    showCloseModal();
+  }
 }
 
 async function confirmClose() {
@@ -847,7 +875,7 @@ async function confirmClose() {
    ========================================================================== */
 
 window.addEventListener("DOMContentLoaded", () => {
-  window.__ionCloseRequested = showCloseModal;
+  window.__ionCloseRequested = onCloseRequested;
   document.getElementById("close-cancel").addEventListener("click", hideCloseModal);
   document.getElementById("close-confirm").addEventListener("click", confirmClose);
   document.getElementById("close-modal").addEventListener("click", (event) => {
