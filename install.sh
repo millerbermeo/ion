@@ -112,4 +112,14 @@ if command -v systemctl >/dev/null 2>&1; then
   systemctl --user daemon-reload >/dev/null 2>&1 || true
 fi
 
+# El ahorro de energía del Wi-Fi retiene los paquetes entrantes hasta el
+# próximo beacon y mete 50-200 ms de lag al mouse remoto (ver el script).
+# Se reaplica en cada actualización; IONCONNECT_KEEP_WIFI_POWERSAVE=1 lo
+# saltea.
+if [ "${IONCONNECT_KEEP_WIFI_POWERSAVE:-0}" != "1" ]; then
+  log "Desactivando el ahorro de energía del Wi-Fi (causa lag en el mouse remoto)..."
+  sudo sh "$INSTALL_DIR/installer/linux/wifi-powersave-off.sh" apply \
+    || log "No se pudo desactivar el ahorro de energía del Wi-Fi — seguí sin cambiarlo."
+fi
+
 log "Listo. Buscá 'IonConnect' en el menú de aplicaciones, o corré 'ionconnect-gui'."

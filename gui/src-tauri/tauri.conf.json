@@ -30,6 +30,12 @@
       "icons/128x128@2x.png",
       "icons/icon.png",
       "icons/icon.ico"
-    ]
+    ],
+    "linux": {
+      "deb": {
+        "postInstallScript": "../../installer/linux/wifi-powersave-off.sh",
+        "postRemoveScript": "../../installer/linux/wifi-powersave-off.sh"
+      }
+    }
   }
 }

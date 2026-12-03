@@ -55,6 +55,15 @@ rm -f ~/.config/systemd/user/ionconnect-core.service && systemctl --user daemon-
 
 (`install.sh` ya hace esto solo desde esta versión.)
 
+### Lag por Wi-Fi
+
+El ahorro de energía del Wi-Fi hace que la tarjeta duerma entre beacons del router y retenga los paquetes entrantes: el mouse remoto va a saltos (medido: RTT de 62 ms con picos de 205 ms contra <5 ms sin ahorro). En Linux, `install.sh` y el `.deb` lo desactivan solos (`/etc/NetworkManager/conf.d/90-ionconnect-wifi-powersave-off.conf`, se reaplica en cada actualización y el `.deb` lo borra al desinstalar). Para conservarlo: `IONCONNECT_KEEP_WIFI_POWERSAVE=1` al correr `install.sh`. A mano (AppImage o instalaciones viejas):
+
+```bash
+sudo iw dev wlan0 set power_save off   # cambiar wlan0 por la interfaz (ip link)
+printf '[connection]\nwifi.powersave = 2\n' | sudo tee /etc/NetworkManager/conf.d/90-ionconnect-wifi-powersave-off.conf
+```
+
 ## Compilar manualmente
 
 Requisitos: [Rust estable](https://rustup.rs/), y en Linux: `libwebkit2gtk-4.1-dev`, `libappindicator3-dev`, `librsvg2-dev`, `libdbus-1-dev`, `build-essential`.
