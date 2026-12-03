@@ -757,6 +757,7 @@ async fn send_entry(
                     .await
                     .is_err()
                 {
+                    log_cut_transfer(&name);
                     return false;
                 }
                 toast.advance(n as u64);
@@ -777,12 +778,25 @@ async fn send_entry(
             }
         }
     }
-    let delivered = sink
+    if sink
         .send(Message::FileEnd(FileEnd { transfer_id }))
         .await
-        .is_ok();
+        .is_err()
+    {
+        log_cut_transfer(&name);
+        return false;
+    }
     info!(%name, "archivo enviado");
-    delivered
+    true
+}
+
+/// El envío de `name` se cortó a mitad de camino: la sesión terminó, o el
+/// peer se desconectó o quedó colgado (ver `Routing::send_bulk`). La GUI
+/// busca esta línea para marcarlo como fallido en vez de dejarlo
+/// "enviando…" para siempre — y por eso tampoco se loguea `archivo
+/// enviado` si el `FileEnd` no salió. `name` va último, como en el resto.
+fn log_cut_transfer(name: &str) {
+    warn!(%name, "envío cortado: el otro equipo dejó de recibir el archivo");
 }
 
 /// Una entrada (archivo o carpeta) de un lote saliente.
@@ -1010,24 +1024,37 @@ pub async fn serve_ipc_file_sends(token_file: PathBuf, sink: FileSink) {
 /// si la red no da abasto, la lectura se frena en vez de acumular trozos en
 /// memoria.
 pub async fn deliver_paths(paths: Vec<PathBuf>, kind: Option<FileBatchKind>, sink: &FileSink) {
-    let routed: Box<dyn Fn(Message) + Send> = match sink {
-        FileSink::Channel(tx) => return send_paths(paths, kind, tx).await,
-        FileSink::Broadcast(routing) => {
-            let routing = routing.clone();
-            Box::new(move |message| routing.broadcast(&message))
-        }
-        FileSink::Peer(routing, device) => {
-            let (routing, device) = (routing.clone(), *device);
-            Box::new(move |message| {
-                routing.send_to(device, message);
-            })
-        }
+    if let FileSink::Channel(tx) = sink {
+        return send_paths(paths, kind, tx).await;
+    }
+    // Una difusión va a los conectados al empezar: ver `broadcast_bulk`.
+    let mut peers = match sink {
+        FileSink::Broadcast(routing) => routing.connected_devices(),
+        FileSink::Peer(..) | FileSink::Channel(_) => Vec::new(),
     };
     let (tx, mut rx) = mpsc::channel::<Message>(8);
     let feeder = tokio::spawn(async move { send_paths(paths, kind, &tx).await });
+    // Por la cola bulk (acotada) y esperando: con la de control, que no
+    // tiene límite, este bucle vaciaba `rx` al instante y la contrapresión
+    // del canal de arriba no frenaba nada — ver `Routing`.
     while let Some(message) = rx.recv().await {
-        routed(message);
+        let anyone_left = match sink {
+            FileSink::Broadcast(routing) => {
+                routing.broadcast_bulk(&mut peers, &message).await;
+                !peers.is_empty()
+            }
+            FileSink::Peer(routing, device) => routing.send_bulk(*device, message).await,
+            FileSink::Channel(_) => unreachable!("resuelto arriba"),
+        };
+        if !anyone_left {
+            // Sin destino (se desconectó o quedó colgado): soltar `rx` corta
+            // a `send_paths`, que deja de leer el disco y cierra el aviso
+            // con error — antes leía el archivo entero para tirarlo y el
+            // aviso decía que se había enviado.
+            break;
+        }
     }
+    drop(rx);
     let _ = feeder.await;
 }
 
@@ -1255,6 +1282,28 @@ mod tests {
             "el .part debería haberse borrado"
         );
         std::fs::remove_dir_all(&dir).ok();
+    }
+
+    /// Si el otro extremo deja de recibir a mitad de camino (sesión cortada,
+    /// peer colgado), `send_entry` lo reporta con `false` en vez de seguir
+    /// leyendo el archivo para nada.
+    #[tokio::test]
+    async fn send_entry_reports_a_transfer_cut_midway() {
+        let dir = tmp_dir("cortado");
+        let path = dir.join("grande.bin");
+        std::fs::write(&path, vec![7u8; CHUNK_SIZE * 3]).expect("escribir el archivo");
+        let (tx, mut rx) = mpsc::channel(1);
+        // Recibe el anuncio y el primer trozo, y se corta.
+        let receiver = tokio::spawn(async move { (rx.recv().await, rx.recv().await) });
+
+        let mut toast = TransferToast::start(Direction::Send, Via::App, "grande.bin", 1, 0);
+        let delivered = send_entry(&path, "grande.bin".to_string(), 9, None, &tx, &mut toast).await;
+
+        assert!(!delivered);
+        let (offer, chunk) = receiver.await.expect("la tarea no debería fallar");
+        assert!(matches!(offer, Some(Message::FileOffer(o)) if o.transfer_id == 9));
+        assert!(matches!(chunk, Some(Message::FileChunk(c)) if c.transfer_id == 9));
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[tokio::test]

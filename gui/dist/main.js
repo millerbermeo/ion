@@ -7,6 +7,13 @@
 
 const THEME_STORAGE_KEY = "ionconnect-theme";
 
+/// En Linux el webview es WebKitGTK, que hace `backdrop-filter` por
+/// software: se apaga (ver `.no-blur` en styles.css). Antes del primer
+/// paint, igual que el tema.
+if (/Linux/.test(navigator.userAgent) && !/Android/.test(navigator.userAgent)) {
+  document.documentElement.classList.add("no-blur");
+}
+
 /// El tema por defecto del producto es oscuro: si no hay preferencia
 /// guardada no se consulta `prefers-color-scheme`, se asume oscuro.
 function applyStoredTheme() {
@@ -111,6 +118,9 @@ function statusDescription(status, role) {
 
 let corePollTimer = null;
 let lastCoreStatus = "stopped";
+/// Versión del log que ya está pintada (ver `CoreLog::seq` en el backend):
+/// el backend solo vuelve a mandar las líneas si cambió.
+let shownLogSeq = null;
 
 const invoke = () => window.__TAURI__.core.invoke;
 
@@ -355,12 +365,25 @@ async function pickAndSendFiles() {
   }
 }
 
+/// El log solo se pide con el panel "Actividad del servicio" abierto: con
+/// él cerrado no hay nada que pintar.
+function logPanelOpen() {
+  return document.getElementById("core-log-disclosure")?.open ?? false;
+}
+
 async function pollCoreSnapshot() {
   try {
-    const snapshot = await invoke()("get_core_snapshot");
+    const wantLog = logPanelOpen();
+    const snapshot = await invoke()("get_core_snapshot", {
+      wantLog,
+      knownLogSeq: wantLog ? shownLogSeq : null,
+    });
     coreRunning = snapshot.running;
     setConnectionIndicator(snapshot.running ? snapshot.status : "stopped");
-    setCoreLog(snapshot.log);
+    if (Array.isArray(snapshot.log)) {
+      setCoreLog(snapshot.log);
+      shownLogSeq = snapshot.log_seq;
+    }
     renderReceivedFiles(snapshot.received_files);
     renderSentFiles(snapshot.sent_files);
     updateCoreToggleLabel();
@@ -375,6 +398,32 @@ function startCorePolling() {
   if (corePollTimer) return;
   pollCoreSnapshot();
   corePollTimer = setInterval(pollCoreSnapshot, 1000);
+}
+
+function stopCorePolling() {
+  clearInterval(corePollTimer);
+  corePollTimer = null;
+}
+
+/// Con la ventana minimizada u oculta no se sondea: cada tick es un IPC, un
+/// JSON y trabajo de WebKit que le quita CPU a la captura e inyección de
+/// entrada justo cuando el usuario está usando el otro equipo. Al volver se
+/// sondea de inmediato, así lo que se ve nunca está viejo.
+function watchVisibilityForPolling() {
+  document.addEventListener("visibilitychange", () => {
+    if (document.hidden) {
+      stopCorePolling();
+    } else {
+      startCorePolling();
+    }
+  });
+  // Al abrir el panel de registro, pintarlo ya en vez de esperar al tick.
+  document.getElementById("core-log-disclosure")?.addEventListener("toggle", () => {
+    if (logPanelOpen()) {
+      shownLogSeq = null;
+      pollCoreSnapshot();
+    }
+  });
 }
 
 async function toggleCore() {
@@ -598,10 +647,11 @@ async function loadSettings() {
   document.getElementById("discovery_enabled").checked =
     settings.discovery_enabled && !(settings.role === "client" && settings.server_address);
   document.getElementById("pairing_mode").value = settings.pairing_mode;
-  // Si el valor guardado no existe como opción, cae en "Todos".
+  // Si el valor guardado no existe como opción, cae en "info" (el valor por
+  // defecto, ver `Settings::default`).
   const logLevel = document.getElementById("log_level");
   logLevel.value = settings.log_level;
-  if (!logLevel.value) logLevel.value = "all";
+  if (!logLevel.value) logLevel.value = "info";
   setRole(settings.role);
   document.getElementById("server_address").value = settings.server_address ?? "";
   peers = (settings.peers ?? []).map((p) => ({ ...p }));
@@ -848,6 +898,7 @@ window.addEventListener("DOMContentLoaded", () => {
   document.getElementById("core-toggle").addEventListener("click", toggleCore);
   document.getElementById("pick-files").addEventListener("click", pickAndSendFiles);
 
+  watchVisibilityForPolling();
   startCorePolling();
 
   loadDeviceId();

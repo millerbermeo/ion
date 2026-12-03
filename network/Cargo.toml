@@ -28,5 +28,10 @@ tokio-rustls = { version = "0.26.4", default-features = false, features = ["ring
 tokio-util = { version = "0.7.18", features = ["codec"] }
 tracing = "0.1.44"
 
+[target.'cfg(target_os = "linux")'.dependencies]
+# Solo para `setsockopt(TCP_NOTSENT_LOWAT)`, que tokio no expone — ver
+# `tls::limit_unsent_bytes`.
+libc = "0.2"
+
 [dev-dependencies]
 tokio = { version = "1.52.3", features = ["test-util"] }

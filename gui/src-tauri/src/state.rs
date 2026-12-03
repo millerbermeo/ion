@@ -1,3 +1,4 @@
+use std::collections::VecDeque;
 use std::path::PathBuf;
 use std::process::Child;
 use std::sync::Mutex;
@@ -20,7 +21,7 @@ pub struct AppState {
     pub settings: Mutex<Settings>,
     pub device_id_hex: String,
     pub core_child: Mutex<Option<Child>>,
-    pub core_log: Mutex<Vec<String>>,
+    pub core_log: Mutex<CoreLog>,
     pub core_status: Mutex<String>,
     pub core_peers: Mutex<Vec<ConnectedPeer>>,
     /// Rutas de los archivos que `core` reportó como recibidos (línea de log
@@ -30,6 +31,42 @@ pub struct AppState {
     /// líneas `enviando archivo` / `archivo enviado` del log de `core` —
     /// para mostrar un progreso ("enviando…" con spinner, luego ✓).
     pub core_sent_files: Mutex<Vec<SentFile>>,
+}
+
+/// Últimas líneas de log de `core`, con un número de versión.
+///
+/// `seq` cambia con cada línea nueva (y al vaciarse), así la GUI puede
+/// preguntar "¿cambió desde la versión N?" y no recibir — ni serializar a
+/// JSON, ni repintar — las mismas cientos de líneas cada segundo.
+#[derive(Debug, Default)]
+pub struct CoreLog {
+    lines: VecDeque<String>,
+    seq: u64,
+}
+
+impl CoreLog {
+    /// Agrega una línea descartando las más viejas por encima de
+    /// `capacity` (`VecDeque`: sin mover las otras 499 en cada línea).
+    pub fn push(&mut self, line: String, capacity: usize) {
+        self.lines.push_back(line);
+        while self.lines.len() > capacity {
+            self.lines.pop_front();
+        }
+        self.seq = self.seq.wrapping_add(1);
+    }
+
+    pub fn clear(&mut self) {
+        self.lines.clear();
+        self.seq = self.seq.wrapping_add(1);
+    }
+
+    pub const fn seq(&self) -> u64 {
+        self.seq
+    }
+
+    pub fn lines(&self) -> Vec<String> {
+        self.lines.iter().cloned().collect()
+    }
 }
 
 /// Estado de un envío de archivo saliente, para el indicador de progreso.
@@ -67,7 +104,7 @@ impl AppState {
             settings: Mutex::new(settings),
             device_id_hex,
             core_child: Mutex::new(None),
-            core_log: Mutex::new(Vec::new()),
+            core_log: Mutex::new(CoreLog::default()),
             core_status: Mutex::new("stopped".to_string()),
             core_peers: Mutex::new(Vec::new()),
             core_received_files: Mutex::new(Vec::new()),

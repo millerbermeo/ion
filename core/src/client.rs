@@ -19,7 +19,7 @@ use tokio::net::{TcpStream, UdpSocket};
 use tokio::sync::Mutex as AsyncMutex;
 use tokio::sync::{mpsc, watch};
 use tokio_rustls::client::TlsStream;
-use tracing::{debug, info, warn};
+use tracing::{debug, info, trace, warn};
 
 use crate::error::CoreError;
 use crate::file_transfer::{FileSink, send_paths, serve_ipc_file_sends};
@@ -764,6 +764,7 @@ async fn session_loop_inner(
     // secuencia sea más nueva (ver `ionconnect_network::is_newer`).
     let mut udp_last_seen: Option<u32> = None;
     let mut udp_buf = [0u8; 64];
+    let remote_text = crate::server::spawn_remote_text_applier(clipboard.clone());
     loop {
         tokio::select! {
             incoming = conn.recv() => {
@@ -784,9 +785,9 @@ async fn session_loop_inner(
                         send_discrete(discrete_tx, CapturedEvent::Key { keycode: k.keycode, modifiers: k.modifiers, pressed: false }).await?;
                     }
                     Some(Message::ClipboardSync(sync)) => {
+                        // Sin esperar: ver `server::spawn_remote_text_applier`.
                         if let Ok(text) = String::from_utf8(sync.data) {
-                            let mut guard = clipboard.lock().await;
-                            let _ = guard.apply_remote_change(text);
+                            remote_text.send_replace(Some(text));
                         }
                     }
                     Some(Message::FileOffer(offer)) => incoming_files.on_offer(offer).await,
@@ -848,8 +849,10 @@ async fn session_loop_inner(
                                 freshest = Some(newer);
                             }
                         }
+                        // `trace`: pasa en casi cada movimiento del mouse,
+                        // dentro del bucle que recibe teclas y clics.
                         if dropped > 0 {
-                            debug!(dropped, "posiciones intermedias descartadas al vaciar el socket UDP");
+                            trace!(dropped, "posiciones intermedias descartadas al vaciar el socket UDP");
                         }
 
                         if let Some((x, y)) = freshest {

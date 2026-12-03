@@ -72,7 +72,11 @@ impl Default for Settings {
             listen_port: 44890,
             discovery_enabled: true,
             pairing_mode: PairingModePreference::RejectUnknown,
-            log_level: "all".to_string(),
+            // `info` y no `all`: con `all` la GUI sube los crates propios a
+            // `trace`, y cada tecla y movimiento muestreado termina en el log
+            // — costo en el camino caliente de la entrada. `info` alcanza para
+            // todo lo que la GUI deriva del log (estado, peers, archivos).
+            log_level: "info".to_string(),
             role: Role::Server,
             peers: Vec::new(),
             server_address: None,

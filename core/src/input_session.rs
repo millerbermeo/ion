@@ -10,7 +10,7 @@ use ionconnect_protocol::{
     KeyboardPress, KeyboardRelease, Message, MouseButton, MouseClick, MouseMove,
 };
 use ionconnect_shared::{DeviceId, KeyModifiers};
-use tracing::{debug, info, warn};
+use tracing::{debug, info, trace, warn};
 
 use crate::clipboard_files::{ControlEvent, ControlEvents};
 use crate::handoff::{Active, HandoffAction, HandoffState};
@@ -590,7 +590,10 @@ fn handle_captured_event(
             if !session.held.accept(&event) {
                 return;
             }
-            info!(?event, "botón/tecla capturado");
+            // `trace` y no `info`: una línea por tecla es costo en el camino
+            // caliente y, peor, deja en el log (visible en la GUI) los keycodes
+            // de todo lo que se escribe.
+            trace!(?event, "botón/tecla capturado");
             // El estado de repetición se alimenta con la pulsación física
             // aunque el control sea local: así, si el hand-off ocurre con
             // una tecla ya mantenida, la repetición arranca con el mismo
@@ -615,7 +618,7 @@ fn handle_captured_event(
             if let Active::Remote(device) = active {
                 forward_button_or_key(event, device, position, routing, &mut session.forwarded);
             } else {
-                info!("botón/tecla no reenviado: control sigue local");
+                trace!("botón/tecla no reenviado: control sigue local");
             }
         }
     }
@@ -1127,7 +1130,7 @@ async fn handle_wayland_input(
             }
         }
         CapturedEvent::MouseButton { button, pressed } => {
-            info!(?button, pressed, "botón capturado (Wayland)");
+            trace!(?button, pressed, "botón capturado (Wayland)");
             state.forwarded.track_forwarded(&event);
             let (x, y) = session.position();
             routing.send_to(
@@ -1145,7 +1148,7 @@ async fn handle_wayland_input(
             modifiers,
             pressed: true,
         } => {
-            info!(keycode, "tecla capturada (Wayland)");
+            trace!(keycode, "tecla capturada (Wayland)");
             state.forwarded.track_forwarded(&event);
             routing.send_to(
                 device,

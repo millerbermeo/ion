@@ -104,15 +104,21 @@ pub fn graceful_kill(child: &mut Child) {
 }
 
 /// Traduce el valor del select de nivel de registro de la GUI al filtro
-/// `RUST_LOG` que entiende `tracing`. "Todos" (`all`) sube al máximo detalle
-/// **de los crates de `IonConnect`** y deja las dependencias (`rustls`,
-/// `tokio`, `mio`) en `info` — un `trace` global las convierte en una manguera.
+/// `RUST_LOG` que entiende `tracing`. "Todos" (`all`) sube a `debug` **los
+/// crates de `IonConnect`** y deja las dependencias (`rustls`, `tokio`,
+/// `mio`) en `info` — un `trace` global las convierte en una manguera.
+///
+/// `debug` y no `trace`: en `trace` se registra cada tecla y clic capturado
+/// (con su keycode, a la vista en el panel de la GUI) y cada lote de
+/// posiciones recibido, en pleno camino de la entrada. "Todos" fue el valor
+/// por defecto hasta hace poco, así que muchas instalaciones lo tienen sin
+/// haberlo elegido; ese detalle queda solo para quien elige `trace`.
 fn log_level_to_rust_log(level: &str) -> String {
     match level {
         "all" | "todos" => concat!(
             "info,",
-            "ionconnect_core=trace,ionconnect_network=trace,ionconnect_input=trace,",
-            "ionconnect_crypto=debug,ionconnect_protocol=debug,ionconnect_ipc=trace,",
+            "ionconnect_core=debug,ionconnect_network=debug,ionconnect_input=debug,",
+            "ionconnect_crypto=debug,ionconnect_protocol=debug,ionconnect_ipc=debug,",
             "ionconnect_clipboard=debug,ionconnect_config=debug,ionconnect_screen=debug"
         )
         .to_string(),
@@ -219,9 +225,9 @@ fn extract_field(line: &str, prefix: &str) -> Option<String> {
 
 /// Lee `reader` línea a línea en un hilo dedicado, la limpia de ANSI, y
 /// la vuelca en `AppState::core_log`/`core_status`/`core_peers` (fuente
-/// de verdad, leída por *polling* desde la GUI) y además la emite como
-/// evento (`core-log`, `core-status`) por si el frontend quiere
-/// reaccionar al instante.
+/// de verdad, leída por *polling* desde la GUI). Los cambios de estado se
+/// emiten además como evento `core-status`; las líneas crudas no — se
+/// emitían una por una sin que nadie las escuchara.
 fn stream_output(app: AppHandle, reader: impl Read + Send + 'static) {
     std::thread::spawn(move || {
         let buf = BufReader::new(reader);
@@ -238,11 +244,7 @@ fn stream_output(app: AppHandle, reader: impl Read + Send + 'static) {
             let state = app.state::<AppState>();
 
             if let Ok(mut log) = state.core_log.lock() {
-                log.push(line.clone());
-                let overflow = log.len().saturating_sub(CORE_LOG_CAPACITY);
-                if overflow > 0 {
-                    log.drain(0..overflow);
-                }
+                log.push(line.clone(), CORE_LOG_CAPACITY);
             }
 
             if let Some(status) = classify_line(&line) {
@@ -290,7 +292,9 @@ fn stream_output(app: AppHandle, reader: impl Read + Send + 'static) {
                         existing.done = true;
                     }
                 } else if (line.contains("error leyendo el archivo")
-                    || line.contains("no se pudo abrir el archivo a enviar"))
+                    || line.contains("no se pudo abrir el archivo a enviar")
+                    // `core::file_transfer::log_cut_transfer`.
+                    || line.contains("envío cortado"))
                     && let Some(name) = trailing_field(&line, "name=")
                 {
                     if let Some(existing) = sent.iter_mut().find(|s| s.name == name) {
@@ -334,8 +338,6 @@ fn stream_output(app: AppHandle, reader: impl Read + Send + 'static) {
                     peers.retain(|p| p.device_id != "server");
                 }
             }
-
-            let _ = app.emit("core-log", &line);
         }
 
         // El lector se queda sin líneas cuando `core` cierra su stdout/stderr
@@ -376,9 +378,9 @@ fn stream_output(app: AppHandle, reader: impl Read + Send + 'static) {
 }
 
 /// Arranca `ionconnect-core` como proceso hijo y transmite su salida a la
-/// GUI vía eventos: `core-log` con cada línea cruda, `core-status` con un
-/// estado corto derivado de esa línea (`starting`, `listening`,
-/// `connected`, `retrying`, `error`). Falla si ya hay una instancia
+/// GUI (ver [`stream_output`]): `core-status` con un estado corto derivado
+/// de cada línea (`starting`, `listening`, `connected`, `retrying`,
+/// `error`). Falla si ya hay una instancia
 /// corriendo, iniciada desde este mismo proceso de GUI.
 #[tauri::command]
 pub fn start_core(app: AppHandle, state: State<AppState>) -> Result<(), String> {
@@ -621,13 +623,26 @@ pub fn stop_core(app: AppHandle, state: State<AppState>) -> Result<(), String> {
 pub struct CoreSnapshot {
     pub running: bool,
     pub status: String,
-    pub log: Vec<String>,
+    /// `None` si la GUI no lo pidió o si no cambió desde `known_log_seq`.
+    pub log: Option<Vec<String>>,
+    pub log_seq: u64,
     pub received_files: Vec<String>,
     pub sent_files: Vec<SentFile>,
 }
 
+/// Ver [`CoreSnapshot`].
+///
+/// El log solo viaja si `want_log` (el panel de registro está abierto) y
+/// cambió desde `known_log_seq`: mandarlo entero cada segundo era copiar,
+/// serializar y repintar cientos de líneas por nada, CPU que se le quitaba
+/// al servidor X y a la inyección de entrada.
 #[tauri::command]
-pub fn get_core_snapshot(state: State<AppState>) -> CoreSnapshot {
+#[allow(clippy::needless_pass_by_value)]
+pub fn get_core_snapshot(
+    state: State<AppState>,
+    want_log: bool,
+    known_log_seq: Option<u64>,
+) -> CoreSnapshot {
     let running = state
         .core_child
         .lock()
@@ -638,11 +653,15 @@ pub fn get_core_snapshot(state: State<AppState>) -> CoreSnapshot {
         .lock()
         .expect("el lock de estado no debería estar envenenado")
         .clone();
-    let log = state
-        .core_log
-        .lock()
-        .expect("el lock del log no debería estar envenenado")
-        .clone();
+    let (log, log_seq) = {
+        let core_log = state
+            .core_log
+            .lock()
+            .expect("el lock del log no debería estar envenenado");
+        let seq = core_log.seq();
+        let changed = known_log_seq != Some(seq);
+        ((want_log && changed).then(|| core_log.lines()), seq)
+    };
     let received_files = state
         .core_received_files
         .lock()
@@ -657,6 +676,7 @@ pub fn get_core_snapshot(state: State<AppState>) -> CoreSnapshot {
         running,
         status,
         log,
+        log_seq,
         received_files,
         sent_files,
     }

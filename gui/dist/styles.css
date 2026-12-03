@@ -1893,6 +1893,27 @@ input[type="number"] {
   }
 }
 
+/* Mismo fallback en Linux (clase puesta por main.js): WebKitGTK calcula
+   `backdrop-filter` por software, y cada repintado — el panel de registro,
+   o el cursor inyectado pasando sobre la ventana — rehacía un desenfoque de
+   20-30 px. Es CPU que se le quitaba al servidor X y a la inyección de
+   entrada, y se notaba como lag del mouse remoto. */
+.no-blur .topbar,
+.no-blur .savebar,
+.no-blur .toast,
+.no-blur .modal,
+.no-blur .modal-overlay {
+  -webkit-backdrop-filter: none;
+  backdrop-filter: none;
+}
+
+.no-blur .topbar,
+.no-blur .savebar,
+.no-blur .toast,
+.no-blur .modal {
+  background: var(--surface-raised);
+}
+
 @media (prefers-contrast: more) {
   :root,
   [data-theme] {

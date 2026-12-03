@@ -394,6 +394,12 @@ async fn handle_peer_connection(
         Arc::new(UdpKey::new(&key_bytes).map_err(CoreError::Network)?)
     };
 
+    // Trozos de archivo: cola aparte y acotada para que nunca se adelanten
+    // a una tecla ni se acumulen en memoria — ver `Routing`. Se registra
+    // antes que la de control: el peer recién figura como conectado con
+    // esta, así ningún envío lo ve a medias y manda trozos por control.
+    let (bulk_tx, mut bulk_rx) = mpsc::channel(BULK_QUEUE_CAPACITY);
+    routing.register_bulk(auth.device_id, bulk_tx);
     let (tx, mut rx) = mpsc::unbounded_channel();
     routing.register(auth.device_id, tx);
 
@@ -409,8 +415,19 @@ async fn handle_peer_connection(
     // nunca correrían y el peer quedaría fantasma en `Routing`/`UdpPeers` —
     // visible como "conectado" en la GUI para siempre. Con esto, cualquier
     // desconexión (limpia o por error) pasa por el mismo cleanup.
+    let remote_text = spawn_remote_text_applier(clipboard.clone());
     let session_result: Result<(), CoreError> = 'session: loop {
         tokio::select! {
+            // En orden: primero lo que el usuario está tecleando/clickeando
+            // hacia este peer, después lo que llega de él, y recién con
+            // ambos vacíos el próximo trozo de archivo. Así una
+            // transferencia grande no mete lag en el teclado.
+            biased;
+            Some(outgoing) = rx.recv() => {
+                if let Err(err) = conn.send(outgoing).await {
+                    break 'session Err(err.into());
+                }
+            }
             incoming = conn.recv() => {
                 let incoming = match incoming {
                     Ok(v) => v,
@@ -418,9 +435,9 @@ async fn handle_peer_connection(
                 };
                 match incoming {
                     Some(Message::ClipboardSync(sync)) => {
+                        // Sin esperar: ver `spawn_remote_text_applier`.
                         if let Ok(text) = String::from_utf8(sync.data) {
-                            let mut guard = clipboard.lock().await;
-                            let _ = guard.apply_remote_change(text);
+                            remote_text.send_replace(Some(text));
                         }
                     }
                     Some(Message::FileOffer(offer)) => incoming_files.on_offer(offer).await,
@@ -498,8 +515,8 @@ async fn handle_peer_connection(
                     _ => {}
                 }
             }
-            Some(outgoing) = rx.recv() => {
-                if let Err(err) = conn.send(outgoing).await {
+            Some(chunk) = bulk_rx.recv() => {
+                if let Err(err) = conn.send(chunk).await {
                     break 'session Err(err.into());
                 }
             }
@@ -557,6 +574,52 @@ async fn broadcast_local_clipboard_changes(
             }
         }
     }
+}
+
+/// Cuántos mensajes de archivo (trozos de hasta `CHUNK_SIZE`, 128 KiB) se
+/// encolan por peer antes de frenar la lectura del disco: ~512 KiB, lo
+/// justo para que la red no se quede sin datos entre lectura y lectura.
+const BULK_QUEUE_CAPACITY: usize = 4;
+
+/// Arranca la tarea que aplica al portapapeles local el texto copiado en el
+/// peer, y devuelve por dónde mandárselo.
+///
+/// El bucle de sesión no puede esperar esto: `apply_remote_change` es una
+/// llamada síncrona al servidor X/compositor, y el mutex lo tiene tomado la
+/// tarea de sondeo mientras lee (`poll_all`, que puede tardar cientos de
+/// milisegundos). Un `lock().await` ahí dentro congelaba ese `select!` — en
+/// el cliente, la inyección de teclas y clics; en el servidor, el envío
+/// hacia el peer de lo que se está tecleando — cada vez que se copiaba algo.
+///
+/// `watch` y no una cola: del portapapeles solo importa el último valor, así
+/// que mandar nunca espera ni se llena, y si llegan dos copias seguidas
+/// mientras se aplica una, la intermedia se descarta en vez de pisar a la
+/// más nueva fuera de orden. La tarea termina sola al dropearse el emisor
+/// (fin de la sesión).
+pub(crate) fn spawn_remote_text_applier(
+    clipboard: Arc<AsyncMutex<ClipboardWatcher<ArboardProvider>>>,
+) -> tokio::sync::watch::Sender<Option<String>> {
+    let (tx, mut rx) = tokio::sync::watch::channel(None::<String>);
+    tokio::spawn(async move {
+        while rx.changed().await.is_ok() {
+            let Some(text) = rx.borrow_and_update().clone() else {
+                continue;
+            };
+            let clipboard = clipboard.clone();
+            let applied = tokio::task::spawn_blocking(move || {
+                clipboard.blocking_lock().apply_remote_change(text)
+            })
+            .await;
+            match applied {
+                Ok(Ok(())) => {}
+                Ok(Err(err)) => {
+                    warn!(%err, "no se pudo aplicar el texto copiado en el otro equipo");
+                }
+                Err(err) => warn!(%err, "la tarea de escritura del portapapeles terminó mal"),
+            }
+        }
+    });
+    tx
 }
 
 /// Publica en el portapapeles local los archivos recibidos de un peer.
@@ -708,6 +771,41 @@ mod tests {
             .expect("recv no debería fallar")
             .expect("se esperaba un mensaje reenviado");
         assert_eq!(received, Message::MouseMove(MouseMove { x: 42, y: 7 }));
+
+        // Trozos de archivo por la cola bulk y, detrás, una entrada por la
+        // de control: la entrada tiene que salir primero aunque se encoló
+        // después, y los trozos llegar todos y en orden. (El runtime del
+        // test es de un hilo: el bucle del servidor recién corre en el
+        // `recv` de abajo, con las dos colas ya cargadas.)
+        let chunk = |n: u8| {
+            Message::FileChunk(ionconnect_protocol::FileChunk {
+                transfer_id: 1,
+                data: vec![n; 16],
+            })
+        };
+        for n in 0..3 {
+            assert!(routing.send_bulk(client_device, chunk(n)).await);
+        }
+        assert!(routing.send_to(client_device, Message::MouseMove(MouseMove { x: 1, y: 2 })));
+        let mut arrivals = Vec::new();
+        for _ in 0..4 {
+            arrivals.push(
+                client_conn
+                    .recv()
+                    .await
+                    .expect("recv no debería fallar")
+                    .expect("se esperaba un mensaje reenviado"),
+            );
+        }
+        assert_eq!(
+            arrivals,
+            vec![
+                Message::MouseMove(MouseMove { x: 1, y: 2 }),
+                chunk(0),
+                chunk(1),
+                chunk(2),
+            ]
+        );
 
         // El cliente reporta su resolución real (portátil chico, por
         // ejemplo) — el servidor debería reemplazar la geometría asumida

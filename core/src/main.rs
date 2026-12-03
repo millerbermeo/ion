@@ -15,6 +15,7 @@ mod transfer_events;
 mod trust_store;
 mod udp_peers;
 
+use std::io::IsTerminal as _;
 use std::path::PathBuf;
 
 use ionconnect_config::{ConfigWatcher, Role, Settings};
@@ -32,7 +33,23 @@ fn config_dir() -> PathBuf {
 fn main() {
     // `RUST_LOG` manda (lo pone la GUI según el select "Nivel de registro");
     // si no está, INFO.
+    //
+    // El log se escribe desde un hilo propio y nunca desde quien loguea:
+    // stdout es un pipe hacia la GUI, y con escritura síncrona un pipe lleno
+    // (la GUI atrasada leyendo) bloqueaba en el `info!`/`debug!` al hilo
+    // que lee el teclado y el mouse — lag de entrada causado por el log.
+    // `lossy`: si el buffer se llena se descartan líneas en vez de frenar.
+    // El guard vacía lo pendiente al dropearse, por eso vive hasta el
+    // `process::exit` del final.
+    let (log_writer, log_guard) = tracing_appender::non_blocking::NonBlockingBuilder::default()
+        .lossy(true)
+        .thread_name("ionconnect-log")
+        .finish(std::io::stdout());
     tracing_subscriber::fmt()
+        .with_writer(log_writer)
+        // Colores solo en una terminal: la GUI los tiene que quitar
+        // (`strip_ansi`) y no aportan nada en el pipe.
+        .with_ansi(std::io::stdout().is_terminal())
         .with_env_filter(
             tracing_subscriber::EnvFilter::try_from_default_env()
                 .unwrap_or_else(|_| tracing_subscriber::EnvFilter::new("info")),
@@ -67,7 +84,7 @@ fn main() {
     }
 
     let runtime = tokio::runtime::Runtime::new().expect("no se pudo crear el runtime de tokio");
-    runtime.block_on(async move {
+    let exit_code = runtime.block_on(async move {
         // Apagado voluntario: la GUI manda SIGTERM al cerrar su ventana (y
         // `PR_SET_PDEATHSIG` lo hace también si la GUI crashea). Al recibirlo
         // se le avisa al otro extremo con `Disconnect` antes de salir, para
@@ -86,15 +103,18 @@ fn main() {
         };
         if let Err(err) = result {
             error!(%err, "ionconnect-core terminó con error");
-            std::process::exit(1);
+            return 1;
         }
-        // Salir ya, sin dejar que `Runtime::drop` espere: la captura X11
-        // corre en un `spawn_blocking` cuyo bucle de eventos nunca retorna
-        // (no hay forma de cancelarlo desde afuera), así que dropear el
-        // runtime colgaría el proceso para siempre en un apagado limpio.
         info!("ionconnect-core detenido");
-        std::process::exit(0);
+        0
     });
+    // Salir ya, sin dejar que `Runtime::drop` espere: la captura X11 corre
+    // en un `spawn_blocking` cuyo bucle de eventos nunca retorna (no hay
+    // forma de cancelarlo desde afuera), así que dropear el runtime colgaría
+    // el proceso para siempre en un apagado limpio. El guard del log sí se
+    // dropea antes, para no perder las últimas líneas.
+    drop(log_guard);
+    std::process::exit(exit_code);
 }
 
 /// Se completa cuando llega SIGTERM o SIGINT (Ctrl-C) en Unix, o Ctrl-C en
