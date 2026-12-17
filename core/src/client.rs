@@ -279,14 +279,22 @@ async fn run_single_session(
         .await?;
     info!(port = udp_port, "puerto UDP anunciado al servidor");
 
-    let clipboard = Arc::new(AsyncMutex::new(ClipboardWatcher::new(
-        ArboardProvider::new().map_err(|e| CoreError::Other(e.to_string()))?,
-    )));
+    // Sin portapapeles (servicio sin `DISPLAY`/`XAUTHORITY`, servidor X
+    // inalcanzable) la sesión sigue funcionando: antes este error cortaba la
+    // conexión recién establecida y el backoff la reintentaba en bucle, con
+    // el mouse trabado entre intentos.
+    let clipboard = match ArboardProvider::new() {
+        Ok(provider) => Some(Arc::new(AsyncMutex::new(ClipboardWatcher::new(provider)))),
+        Err(err) => {
+            warn!(%err, "portapapeles no disponible — se sigue sin sincronizarlo");
+            None
+        }
+    };
 
     session_loop(
         &mut conn,
         injector,
-        &clipboard,
+        clipboard.as_ref(),
         &udp_socket,
         &udp_key,
         outgoing_tx,
@@ -454,6 +462,9 @@ async fn poll_clipboard_changes(
     sink: mpsc::Sender<ClipboardChange>,
 ) {
     let mut ticker = tokio::time::interval(CLIPBOARD_POLL_INTERVAL);
+    // Un fallo persistente se repetiría dos veces por segundo: se avisa solo
+    // al empezar a fallar.
+    let mut failing = false;
     loop {
         ticker.tick().await;
         let clipboard = clipboard.clone();
@@ -461,11 +472,17 @@ async fn poll_clipboard_changes(
             tokio::task::spawn_blocking(move || clipboard.blocking_lock().poll_all()).await;
         match polled {
             Ok(Ok(change)) => {
+                failing = false;
                 if !change.is_empty() && sink.send(change).await.is_err() {
                     break;
                 }
             }
-            Ok(Err(err)) => warn!(%err, "error leyendo el portapapeles"),
+            Ok(Err(err)) => {
+                if !failing {
+                    warn!(%err, "error leyendo el portapapeles");
+                    failing = true;
+                }
+            }
             Err(err) => {
                 warn!(%err, "la tarea de lectura del portapapeles terminó mal");
                 break;
@@ -481,14 +498,16 @@ async fn poll_clipboard_changes(
 async fn session_loop(
     conn: &mut ClientConnection,
     injector: &mut ClientInjector,
-    clipboard: &Arc<AsyncMutex<ClipboardWatcher<ArboardProvider>>>,
+    clipboard: Option<&Arc<AsyncMutex<ClipboardWatcher<ArboardProvider>>>>,
     udp_socket: &UdpSocket,
     udp_key: &UdpKey,
     outgoing_tx: &mpsc::Sender<Message>,
     outgoing_rx: &mut mpsc::Receiver<Message>,
 ) -> Result<(), CoreError> {
+    // Sin portapapeles `clipboard_tx` se descarta enseguida: el canal queda
+    // cerrado y su rama del `select!` deja de dispararse.
     let (clipboard_tx, clipboard_rx) = mpsc::channel(4);
-    let poller = tokio::spawn(poll_clipboard_changes(clipboard.clone(), clipboard_tx));
+    let poller = clipboard.map(|c| tokio::spawn(poll_clipboard_changes(c.clone(), clipboard_tx)));
 
     // Transferencias entrantes desde el servidor — se escriben a
     // `<Escritorio>/ionconnect/`. Vive por sesión; los `.part` a medias se
@@ -537,7 +556,9 @@ async fn session_loop(
 
     // Cada reconexión arranca su propio sondeo: sin esto se acumularía uno
     // por sesión, todos leyendo el mismo portapapeles.
-    poller.abort();
+    if let Some(poller) = poller {
+        poller.abort();
+    }
     // Cerrar los dos canales le avisa a la inyección que la sesión terminó:
     // drena lo discreto pendiente, libera lo que quedó presionado
     // (`HeldInput::release_all`) y recién ahí termina — por eso se la espera
@@ -746,7 +767,7 @@ async fn session_loop_inner(
     conn: &mut ClientConnection,
     moves_tx: &watch::Sender<Option<(i32, i32)>>,
     discrete_tx: &mpsc::Sender<Discrete>,
-    clipboard: &Arc<AsyncMutex<ClipboardWatcher<ArboardProvider>>>,
+    clipboard: Option<&Arc<AsyncMutex<ClipboardWatcher<ArboardProvider>>>>,
     udp_socket: &UdpSocket,
     udp_key: &UdpKey,
     mut clipboard_rx: mpsc::Receiver<ClipboardChange>,
@@ -764,7 +785,7 @@ async fn session_loop_inner(
     // secuencia sea más nueva (ver `ionconnect_network::is_newer`).
     let mut udp_last_seen: Option<u32> = None;
     let mut udp_buf = [0u8; 64];
-    let remote_text = crate::server::spawn_remote_text_applier(clipboard.clone());
+    let remote_text = clipboard.map(|c| crate::server::spawn_remote_text_applier(c.clone()));
     loop {
         tokio::select! {
             incoming = conn.recv() => {
@@ -786,7 +807,7 @@ async fn session_loop_inner(
                     }
                     Some(Message::ClipboardSync(sync)) => {
                         // Sin esperar: ver `server::spawn_remote_text_applier`.
-                        if let Ok(text) = String::from_utf8(sync.data) {
+                        if let (Some(remote_text), Ok(text)) = (&remote_text, String::from_utf8(sync.data)) {
                             remote_text.send_replace(Some(text));
                         }
                     }
@@ -888,13 +909,17 @@ async fn session_loop_inner(
 /// para poder pegarlos; los arrastrados ya quedaron en su carpeta.
 async fn finish_batch(
     incoming_files: &mut crate::file_transfer::IncomingFiles,
-    clipboard: &Arc<AsyncMutex<ClipboardWatcher<ArboardProvider>>>,
+    clipboard: Option<&Arc<AsyncMutex<ClipboardWatcher<ArboardProvider>>>>,
     end: ionconnect_protocol::FileBatchEnd,
 ) {
     if let Some(batch) = incoming_files.on_batch_end(end).await
         && batch.kind == FileBatchKind::Clipboard
     {
-        crate::server::publish_received_files(clipboard, batch.paths).await;
+        if let Some(clipboard) = clipboard {
+            crate::server::publish_received_files(clipboard, batch.paths).await;
+        } else {
+            warn!("archivos recibidos pero sin portapapeles para publicarlos — quedan en su carpeta");
+        }
     }
 }
 
