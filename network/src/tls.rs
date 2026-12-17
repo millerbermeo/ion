@@ -14,6 +14,9 @@ use crate::error::NetworkError;
 /// un `ServerName` igualmente, así que se usa siempre el mismo valor fijo.
 const TLS_SERVER_NAME: &str = "ionconnect.local";
 
+/// Plazo máximo para establecer la conexión TCP (no incluye el handshake TLS).
+const CONNECT_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(5);
+
 /// Conecta por TCP a `addr` y sube la conexión a TLS 1.3 como cliente.
 ///
 /// # Errors
@@ -29,7 +32,14 @@ pub async fn connect_tls(
     addr: SocketAddr,
     client_config: Arc<ClientConfig>,
 ) -> Result<Connection<client::TlsStream<TcpStream>>, NetworkError> {
-    let tcp = TcpStream::connect(addr).await?;
+    // Sin plazo propio, un servidor que no contesta (Wi-Fi caído, equipo
+    // apagado) dejaba el `connect` esperando los ~2 minutos del timeout del
+    // kernel (`Connection timed out`) antes de que el backoff reintentara.
+    let tcp = tokio::time::timeout(CONNECT_TIMEOUT, TcpStream::connect(addr))
+        .await
+        .map_err(|_| {
+            std::io::Error::new(std::io::ErrorKind::TimedOut, "tiempo de conexión agotado")
+        })??;
     tcp.set_nodelay(true)?;
     limit_unsent_bytes(&tcp);
     let server_name = ServerName::try_from(TLS_SERVER_NAME)
